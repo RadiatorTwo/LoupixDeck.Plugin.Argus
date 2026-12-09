@@ -9,13 +9,29 @@ namespace LoupixDeck.Plugin.Argus;
 /// <summary>
 /// Reads sensor data from Argus Monitor's shared-memory data API.
 ///
-/// Layout (from argus_monitor_data_api.h, #pragma pack(1)):
-///   ArgusMonitorData header  =  240 bytes
-///     +  0  Signature                    u32
+/// The first 20 bytes are the same in every layout (from argus_monitor_data_api.h, #pragma pack(1)):
+///     +  0  Signature                    u32   0x4D677241 ("ArgM") while Argus provides data
 ///     +  4  ArgusMajor/MinorA/MinorB/Extra  4 * u8
 ///     +  8  ArgusBuild                   u32
 ///     + 12  Version                      u32
 ///     + 16  CycleCounter                 u32
+///
+/// Version >= 3 (Argus Monitor 7.5.01 and later). Later versions only extend it compatibly.
+///   ArgusMonitorData header  =  344 bytes
+///     + 20  OffsetForSensorType[32]      32 * u32
+///     +148  SensorCount[32]              32 * u32
+///     +276  TotalSensorCount             u32
+///     +280  Reserved[16]                 16 * u32
+///   Each ArgusMonitorSensorData         = 209 bytes
+///     +  0  SensorType                   u8
+///     +  1  Label                        wchar_t[64]   (128 bytes UTF-16)
+///     +129  UnitString                   wchar_t[32]   ( 64 bytes UTF-16)
+///     +193  Value                        f64
+///     +201  DataIndex                    u32
+///     +205  SensorIndex                  u32
+///
+/// Version &lt; 3 (older Argus Monitor), still read so those installs keep working.
+///   ArgusMonitorData header  =  240 bytes
 ///     + 20  OffsetForSensorType[27]      27 * u32
 ///     +128  SensorCount[27]              27 * u32
 ///     +236  TotalSensorCount             u32
@@ -26,6 +42,8 @@ namespace LoupixDeck.Plugin.Argus;
 ///     +196  Value                        f64
 ///     +204  DataIndex                    u32
 ///     +208  SensorIndex                  u32
+///
+/// Label and UnitString may fill the whole array without a terminating 0.
 /// </summary>
 public sealed class ArgusMonitorService : IDisposable
 {
@@ -33,12 +51,28 @@ public sealed class ArgusMonitorService : IDisposable
     private const string MutexName = "Global\\ARGUSMONITOR_DATA_INTERFACE_MUTEX";
     private const string ProcessName = "ArgusMonitor";
 
-    private const int SensorEntrySize = 212;
+    private const uint Signature = 0x4D677241;
+    private const uint ApiVersion3 = 3;
     private const int MaxSensorCount = 512;
 
+    private const int OffsetSignature = 0;
+    private const int OffsetVersion = 12;
     private const int OffsetCycleCounter = 16;
-    private const int OffsetTotalSensorCount = 236;
-    private const int OffsetSensorData = 240;
+    private const int OffsetSensorTypeOffsets = 20;
+
+    private static readonly DataLayout LayoutV3 = new(
+        SensorTypeSlots: 32, OffsetTotalSensorCount: 276, OffsetSensorData: 344,
+        EntrySize: 209, TypeSize: 1, OffsetLabel: 1, OffsetUnit: 129, OffsetValue: 193, OffsetDataIndex: 201,
+        OffsetSensorIndex: 205);
+
+    private static readonly DataLayout LayoutLegacy = new(
+        SensorTypeSlots: 27, OffsetTotalSensorCount: 236, OffsetSensorData: 240,
+        EntrySize: 212, TypeSize: 4, OffsetLabel: 4, OffsetUnit: 132, OffsetValue: 196, OffsetDataIndex: 204,
+        OffsetSensorIndex: 208);
+
+    private const int LabelBytes = 128;
+    private const int UnitBytes = 64;
+    private const int MaxEntrySize = 212;
 
     // Reconnect cadence when Argus Monitor isn't running.
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(2);
@@ -59,7 +93,7 @@ public sealed class ArgusMonitorService : IDisposable
     private long _lastChangeTicks;
 
     // Sensor entries copied out of the section, so parsing happens after the mutex is released.
-    private readonly byte[] _buffer = new byte[MaxSensorCount * SensorEntrySize];
+    private readonly byte[] _buffer = new byte[MaxSensorCount * MaxEntrySize];
 
     private volatile IReadOnlyList<ArgusSensor> _sensors = Array.Empty<ArgusSensor>();
 
@@ -267,20 +301,23 @@ public sealed class ArgusMonitorService : IDisposable
     {
         sensors = null;
 
-        if (!TryCopySensorData(out var count))
+        if (!TryCopySensorData(out var count, out DataLayout? layout))
             return false;
 
         var list = new List<ArgusSensor>(count);
         for (var i = 0; i < count; i++)
         {
-            ReadOnlySpan<byte> entry = _buffer.AsSpan(i * SensorEntrySize, SensorEntrySize);
+            ReadOnlySpan<byte> entry = _buffer.AsSpan(i * layout!.EntrySize, layout.EntrySize);
 
-            var type = (ArgusSensorType)BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(0, 4));
-            var label = ReadWideString(entry.Slice(4, 128));
-            var unit = ReadWideString(entry.Slice(132, 64));
-            var value = BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(entry.Slice(196, 8)));
-            var dataIndex = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(204, 4));
-            var sensorIndex = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(208, 4));
+            var type = (ArgusSensorType)(layout.TypeSize == 1
+                ? entry[0]
+                : BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(0, 4)));
+            var label = ReadWideString(entry.Slice(layout.OffsetLabel, LabelBytes));
+            var unit = ReadWideString(entry.Slice(layout.OffsetUnit, UnitBytes));
+            var value = BitConverter.Int64BitsToDouble(
+                BinaryPrimitives.ReadInt64LittleEndian(entry.Slice(layout.OffsetValue, 8)));
+            var dataIndex = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(layout.OffsetDataIndex, 4));
+            var sensorIndex = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(layout.OffsetSensorIndex, 4));
 
             list.Add(new ArgusSensor(type, label, unit, value, dataIndex, sensorIndex));
         }
@@ -295,9 +332,10 @@ public sealed class ArgusMonitorService : IDisposable
     /// Copies the sensor entries into <see cref="_buffer"/> while holding Argus's mutex. The lock
     /// covers only the copy, so Argus's writer is not blocked while we decode strings.
     /// </summary>
-    private unsafe bool TryCopySensorData(out int count)
+    private unsafe bool TryCopySensorData(out int count, out DataLayout? layout)
     {
         count = 0;
+        layout = null;
 
         if (_accessor == null || _mutex == null)
             return false;
@@ -318,7 +356,7 @@ public sealed class ArgusMonitorService : IDisposable
 
                 // Every read below stays inside the mapped section.
                 var capacity = (int)Math.Min(_accessor.Capacity, int.MaxValue);
-                if (capacity < OffsetSensorData)
+                if (capacity < LayoutLegacy.OffsetSensorData)
                     return false;
 
                 var view = new ReadOnlySpan<byte>(basePtr, capacity);
@@ -327,14 +365,35 @@ public sealed class ArgusMonitorService : IDisposable
                 if (cycleCounter == _lastCycleCounter)
                     return false;
 
-                var totalSensorCount = BinaryPrimitives.ReadUInt32LittleEndian(view.Slice(OffsetTotalSensorCount, 4));
-                var fitCount = (uint)((capacity - OffsetSensorData) / SensorEntrySize);
+                // Whatever happens below, this counter value has been looked at.
+                _lastCycleCounter = cycleCounter;
+
+                if (BinaryPrimitives.ReadUInt32LittleEndian(view.Slice(OffsetSignature, 4)) != Signature)
+                    return false;
+
+                var version = BinaryPrimitives.ReadUInt32LittleEndian(view.Slice(OffsetVersion, 4));
+                DataLayout current = version >= ApiVersion3 ? LayoutV3 : LayoutLegacy;
+                if (capacity < current.OffsetSensorData)
+                    return false;
+
+                var totalSensorCount = BinaryPrimitives.ReadUInt32LittleEndian(
+                    view.Slice(current.OffsetTotalSensorCount, 4));
+
+                if (current == LayoutV3)
+                {
+                    // Same checks as IsValidSensorData() in argus_monitor_data_api.h: a snapshot that
+                    // fails them is not complete, so it is skipped rather than clamped.
+                    if (totalSensorCount > MaxSensorCount || !SensorRangesValid(view, current, totalSensorCount))
+                        return false;
+                }
+
+                var fitCount = (uint)((capacity - current.OffsetSensorData) / current.EntrySize);
                 totalSensorCount = Math.Min(totalSensorCount, Math.Min(MaxSensorCount, fitCount));
 
                 count = (int)totalSensorCount;
-                view.Slice(OffsetSensorData, count * SensorEntrySize).CopyTo(_buffer);
+                view.Slice(current.OffsetSensorData, count * current.EntrySize).CopyTo(_buffer);
 
-                _lastCycleCounter = cycleCounter;
+                layout = current;
                 return true;
             }
             finally
@@ -356,6 +415,22 @@ public sealed class ArgusMonitorService : IDisposable
                 try { _mutex.ReleaseMutex(); } catch { }
             }
         }
+    }
+
+    // Every sensor type's range [offset, offset + count) must lie inside the first totalSensorCount
+    // entries. Compared by subtraction, so a huge offset or count cannot overflow.
+    private static bool SensorRangesValid(ReadOnlySpan<byte> view, DataLayout layout, uint totalSensorCount)
+    {
+        var offsetsStart = OffsetSensorTypeOffsets;
+        var countsStart = OffsetSensorTypeOffsets + (layout.SensorTypeSlots * 4);
+        for (var type = 0; type < layout.SensorTypeSlots; type++)
+        {
+            var offset = BinaryPrimitives.ReadUInt32LittleEndian(view.Slice(offsetsStart + (type * 4), 4));
+            var typeCount = BinaryPrimitives.ReadUInt32LittleEndian(view.Slice(countsStart + (type * 4), 4));
+            if (offset > totalSensorCount || typeCount > totalSensorCount - offset)
+                return false;
+        }
+        return true;
     }
 
     // Argus exposes the CPU bus/FSB clock and the per-core multiplier separately.
@@ -419,6 +494,19 @@ public sealed class ArgusMonitorService : IDisposable
         return Encoding.Unicode.GetString(bytes);
     }
 }
+
+/// <summary>Byte offsets of one version of the shared-memory layout; see <see cref="ArgusMonitorService"/>.</summary>
+internal sealed record DataLayout(
+    int SensorTypeSlots,
+    int OffsetTotalSensorCount,
+    int OffsetSensorData,
+    int EntrySize,
+    int TypeSize,
+    int OffsetLabel,
+    int OffsetUnit,
+    int OffsetValue,
+    int OffsetDataIndex,
+    int OffsetSensorIndex);
 
 /// <summary>A status message of <see cref="ArgusMonitorService"/>: an English format string and its
 /// arguments, translated by the plugin when shown.</summary>

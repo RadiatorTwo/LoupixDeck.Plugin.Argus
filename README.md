@@ -8,6 +8,9 @@ Windows only. Argus Monitor must be running with its data API turned on
 reports this as an unmet requirement: the LoupixDeck Plugins page marks it
 "Needs attention" and "Show Status" in the plugin settings says why.
 
+The plugin reads version 3 of the [Argus Monitor data API](https://github.com/argotronic/argus_data_api)
+(Argus Monitor 7.5.01 and later) and the older layout of earlier Argus Monitor versions.
+
 ## Commands
 
 Both commands draw pixel tiles in the 5×7 bitmap-font style of the hardware-display design
